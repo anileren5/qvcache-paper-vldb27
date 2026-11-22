@@ -1,1 +1,21 @@
 \section{Background} 
+
+\subsection{Nearest Neighbor Search}
+The \textit{k-nearest neighbor (k-NN)} problem, also referred to as vector search, can be formally defined as follows: Given a set of vectors $P$ in a $d$-dimensional space, i.e., $\forall p \in P, \; p \in \mathbb{R}^d$, and a query vector $q \in \mathbb{R}^d$, the objective is to return a set $X \subseteq P$ of $k$ vectors closest to $q$ according to a distance function $d$. That is, $|X| = k  \land \max_{x \in X} d(q, x) \le \min_{p \in P \setminus X} d(q, p)$. 
+The exact solution relies on exhaustive search, which computes distances between $q$ and all vectors in $P$, incurring a time complexity of $O(|P| \cdot d)$.
+
+This cost is prohibitive at scale, motivating extensive research on \emph{Approximate Nearest Neighbor (ANN)} search. ANN methods trade exactness for efficiency by reducing the number of distance evaluations~\cite{diskann,HNSWMalkovY16,elpis,nsg,spann} and/or lowering the cost of individual distance computations~\cite{product-quantization}. This trade-off typically manifests as reduced recall.
+
+The accuracy of ANN algorithms is commonly evaluated using \textit{recall@k}, defined as 
+$
+\frac{|X' \cap X|}{k},
+$ 
+where $X'$ is the result set returned by the ANN algorithm, $X$ represents the exact $k$-NN result obtained via exhaustive search, also known as ground-truth. System performance is typically characterized using \emph{latency} and \emph{throughput}, measured in queries per second (QPS).
+
+\subsection{Vector Search Indexes}
+
+Existing approximate nearest neighbor (ANN) systems employ indexing structures to efficiently identify a promising subset of vectors for comparison. The most common types of vector search indexes are clustering-based \cite{adaivf, spann, douze2024faiss} and graph-based indexes \cite{HNSWMalkovY16, diskann, freshdiskann, starling}.
+
+Clustering-based indexes partition the vector space into regions, each represented by a centroid obtained through a clustering algorithm \cite{10.14778/3425879.3425887, bessa2026emeansoutperformingkmeansin}. Data vectors are assigned to the partition whose centroid is closest to them. At query time, only a small subset of partitions is searched, typically selected based on the proximity of their centroids to the query vector.
+
+Graph-based indexes generally achieve better search performance and recall, although they incur higher construction costs. They organize vectors into a proximity graph, where each vector is connected to a small number of its nearest neighbors. At query time, the search begins at an entry point and greedily traverses the graph, progressively moving toward closer vectors while avoiding less promising regions.
