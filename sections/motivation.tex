@@ -1,5 +1,152 @@
 \section{Motivation}
+\label{sec:motivation}
+
+Existing systems \cite{aker,potluck,proximity} are query-materialized caches, storing each past query together with the top-$k$ it returned, and they answer a new query by selecting one of those lists. Two consequences follow from that access path, and both can be stated geometrically. The similarity threshold that decides a hit is set by the distance to the nearest cached neighbor and does not grow with $k$ \cite{aker}, so when the $k$-th neighbor lies much farther from the query than the closest one, most of the query volume in which reuse would be valid stays unserved. And because a hit returns one frozen list, neighbors that already sit in the cache cannot be assembled into a top-$k$ that no single past query returned. The same access path also determines how fresh a cache can stay under updates. We state both arguments below; Section~\ref{sec:qvcache} shows how QVCache cache implements them.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.8\columnwidth]{figures/motivation/neighbor-spread.pdf}
+  \caption{Neighbor spread $\rho_k(q) = r_k(q)/r_1(q)$ on SPACEV and TriviaQA. The lines are the means over queries and the bands are one standard deviation.}
+  \label{fig:neighbor-spread}
+\end{figure}
 
 \subsection{Uncovering Hidden Cache Hits}
+\label{sec:motivation-hits}
 
-\subsection{Stricter Consistency Model}
+Let $P \subset \mathbb{R}^d$ be the indexed collection and write $r_j(q)$ for the distance from a query $q$ to its $j$-th nearest neighbor in $P$, so the exact top-$k$ is the set of points of $P$ inside the ball $B(q, r_k(q))$. Suppose the cache has observed queries $q_1,\dots,q_N$ and stored the corresponding answers $A_i = \mathrm{kNN}_P(q_i)$ for each $i = 1,\ldots,N$.
+
+A query-materialized cache admits an incoming query $q$ when its distance to some cached query $q_i$ is at most the similarity threshold $\theta_i$, and it then returns $A_i$ unchanged. Its servable region is therefore a union of balls centered on previously issued queries,
+\begin{equation}
+  \mathcal{Q}
+  \;=\;
+  \bigcup_{i=1}^{N} B(q_i, \theta_i).
+  \label{eq:cov-qry}
+\end{equation}
+A query can fall outside \(\mathcal{Q}\) for two independent reasons. First, the similarity threshold $\theta_i$ is determined by the first neighbor and does not grow with $k$. Second, a hit can return only one of the lists $A_i$.
+
+\subsubsection{$k$-Unawareness}
+\label{sec:motivation-k}
+
+Aker initializes $\theta_i$ to a fraction, $1/4$, of the distance from $q_i$ to the nearest vector in $A_i$ and does not raise $\theta_i$ above that distance~\cite{aker}. Hence
+\begin{equation}
+  \frac{r_1(q_i)}{4} \;<\; \theta_i \;<\; r_1(q_i),
+  \label{eq:theta-r1}
+\end{equation}
+and neither side depends on $k$. The similarity thresholds that bound \(\mathcal{Q}\) stay on the scale of the first neighbor for every requested $k$.
+
+Define the spread of neighbor distances at $q$ by $\rho_k(q) = r_k(q) / r_1(q)$. By definition, $r_1(q) \le r_2(q) \le \cdots \le r_k(q)$, so $\rho_k$ is non-decreasing in $k$ and $\rho_1 = 1$. On workloads whose neighborhoods are not tightly concentrated, the spread grows with $k$. As Figure~\ref{fig:neighbor-spread} shows, the mean spread on SPACEV is about $1.2$ at $k = 10$ and rises above $1.3$ as $k$ increases, while on TriviaQA it stays near $1.02$. The exact answer of such a query lives in a ball of radius $r_k(q) = \rho_k(q)\, r_1(q)$, while \eqref{eq:theta-r1} only admits queries within a similarity threshold of order $r_1(q)$. A query can lie near a single cached query $q_i$ and still miss.
+
+
+
+The discrepancy is a volume, not a constant factor. The volume of a Euclidean ball scales as $r^d$ \cite{janson2006volume}, and $\theta_i \le r_1(q_i)$, so around a cached query
+\begin{equation}
+  \frac{\mathrm{Vol}\bigl(B(q_i, r_k(q_i))\bigr)}
+       {\mathrm{Vol}\bigl(B(q_i, \theta_i)\bigr)}
+  \;=\;
+  \Bigl(\frac{r_k(q_i)}{\theta_i}\Bigr)^{d}
+  \;\ge\;
+  \rho_k(q_i)^{d}.
+  \label{eq:volume-ratio}
+\end{equation}
+
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth, trim=4cm 1cm 4cm 1cm, clip]{figures/motivation/composition_geometry.pdf}
+  \caption{The geometry of composition. The top-$k$ neighbors of $q_3$, for $k = 5$, are already in the cache, but $q_3$ is still a miss: it lies outside the hit region of every cached query, whether or not that region is aware of $k$.}
+  \label{fig:composition-geometry}
+\end{figure}
+
+A value $\rho_k > 1$ therefore produces a hit-volume ratio, exponential in the dimension. Since $d$ is typically a few hundred, this additional volume is huge, and a query that falls in it can be served as a cache hit with no loss of recall. Aker~\cite{aker} wastes that opportunity: its similarity threshold stops at the scale of $r_1$, so most of the volume in which a query could be served as a cache hit is never used.
+
+This implies that an effective approximate cache should take $k$ into account when it learns its similarity thresholds. A threshold that grows with $k$ admits a larger hit volume, and a separate threshold for each $k$ keeps that gain from degrading recall. These two requirements drive the threshold-learning mechanism of QVCache.
+
+\subsubsection{Compositional Reuse}
+\label{sec:motivation-composition}
+
+Independently of how large $\theta_i$ is, the correct top-$k$ can be split across several stored lists. Let $S = \bigcup_{i=1}^{N} A_i$ be the set of vectors those lists contain.
+
+\begin{proposition}[Composition]
+\label{prop:composition}
+If\/ $\operatorname{kNN}_P(q) \subseteq S$, then\/ $\operatorname{kNN}_S(q) = \operatorname{kNN}_P(q)$.
+\end{proposition}
+
+\begin{proof}
+Every cached answer is drawn from $P$, so $S \subseteq P$. Dropping points from $P$ cannot bring the $k$-th neighbor closer, and therefore $r^{S}_k(q) \ge r_k(q)$. If $\operatorname{kNN}_P(q) \subseteq S$, those $k$ points remain in $S$ and each lies at distance at most $r_k(q)$, so $r^{S}_k(q) \le r_k(q)$. The two bounds agree, and the $k$ nearest points of $q$ in $S$ are exactly the $k$ nearest points of $q$ in $P$ (ties aside).
+\end{proof}
+
+Proposition~\ref{prop:composition} implies that the exact top-$k$ can be recovered from $S$ whenever $\operatorname{kNN}_P(q) \subseteq S$, even if those neighbors are spread across several stored lists that no single cached query returned. A query-materialized cache cannot exploit this property: on a hit it returns one list $A_i$ unchanged, and it admits a query only when that query falls in the hit region of some cached query. The cache therefore misses when $\operatorname{kNN}_P(q)$ is split across two or more lists, or when $q \notin \mathcal{Q}$ even though $\operatorname{kNN}_P(q) \subseteq S$.
+
+Figure~\ref{fig:composition-geometry} illustrates the second case. Queries $q_1$ and $q_2$ cached the lists $[v_3, v_2, v_4, v_1, v_0]$ and $[v_9, v_7, v_5, v_8, v_6]$, so all of those vectors lie in $S$. A new query $q_3$ lies outside the hit region of each cached query---whether that region uses a tight first-neighbor threshold (black) or a larger $k$-aware threshold (red). Nevertheless, the top-$k$ of $q_3$ is already in $S$, namely $[v_5, v_7, v_6, v_4, v_3]$. Making the hit regions $k$-aware does not turn this into a hit; serving $q_3$ exactly requires searching over $S$, a data-materialized access path.
+
+A data-materialized cache stores $S$ in a searchable index and answers $q$ by computing $\mathrm{kNN}_S(q)$. Write $r^{S}_j(q)$ for the distance from $q$ to its $j$-th nearest neighbor in $S$, extending the notation $r_j(q)$ on $P$, with $r^{S}_1(q) \le r^{S}_2(q) \le \cdots$. Its servable region is the set of queries for which $S$ is a local surrogate of $P$,
+\begin{equation}
+  \mathcal{D}
+  \;=\;
+  \bigl\{\, q : r^{S}_j(q) \le \theta(q) \,\bigr\},
+  \label{eq:cov-data}
+\end{equation}
+where the rank $j$ and the threshold $\theta$ are chosen by the implementation. The two access paths differ in what the hit test measures. A query-materialized cache tests similarity to past \emph{queries}, admitting $q$ when $d(q,q_i) \le \theta_i$ for some cached $q_i$. A data-materialized cache tests whether $S$ is a local surrogate: it searches $S$ and admits $q$ when $r^{S}_j(q) \le \theta(q)$. A $k$-unaware design may set $j=1$ and use a single threshold $\theta(q)$. For a query that requests $k$ neighbors, a $k$-aware design may set $j$ to any rank in $\{1,\ldots,k\}$ and learn a corresponding threshold, written $\theta(q,k)$ when $\theta$ depends on $k$. Section~\ref{sec:qvcache} instantiates \eqref{eq:cov-data} in QVCache with concrete algorithms.
+
+Compositional reuse motivates this access path: a hit must assemble an answer from $S$, not return one frozen list. Figure~\ref{fig:compositional-reuse} contrasts the two servable, i.e.\ hit, regions on SPACEV and TriviaQA. Aker's region is a union of disks around cached queries. QVCache's region is irregular---it can serve queries whose top-$k$ draws vectors materialized under several past queries---and is strictly larger; $k$-aware thresholds widen the gap further. The plots use a two-dimensional PCA projection; in the underlying high-dimensional space the gap between the two hit regions would be much more pronounced.
+
+
+
+
+
+
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}{0.9\columnwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/motivation/compositional_reuse_2d_spacev.pdf}
+    \caption{SPACEV}
+    \label{fig:compositional-reuse-spacev}
+  \end{subfigure}
+
+  \vspace{0.4em}
+
+  \begin{subfigure}{0.9\columnwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/motivation/compositional_reuse_2d_triviaqa.pdf}
+    \caption{TriviaQA}
+    \label{fig:compositional-reuse-triviaqa}
+  \end{subfigure}
+  \caption{Hit regions of Aker and QVCache on SPACEV and TriviaQA after the cache has seen the queries in the sample. Each figure shows a sample of $200$ data vectors and $20$ queries, projected onto two dimensions by PCA, with $k = 10$. Aker's fraction of $r_1$ is fixed to the average of its two bounds, $(1 + 1/4)/2$.}
+  \label{fig:compositional-reuse}
+\end{figure}
+
+\subsection{A Stricter Consistency Model}
+\label{sec:motivation-consistency}
+
+The access path in query-materialized caches also affects the cost of staying consistent as the collection changes.
+
+Deletions are the easier case. A deleted vector is marked invalid and is not returned in later top-$k$ results. If that vector belonged to a cached list, the list can be left with fewer than $k$ live neighbors. Aker~\cite{aker} avoids this by retrieving $\Delta$ reserve vectors on a cache miss, with the default $\Delta = 10$ when $k = 10$. Each cached entry then stores $k + \Delta = 2k$ vectors, which halves the effective cache capacity.
+
+Insertions are expensive enough that staleness is preferred to freshness. Consider one insertion while $N$ query--answer pairs are cached. The new vector may enter the top-$k$ of any of those entries, and each entry must be checked on its own, at a cost of $O(k)$ distance computations. Restoring insertion visibility for every cached entry therefore costs $O(Nk)$. Each entry stores $\Theta(k)$ vectors and $S$ is their union, so $|S| \le Nk$. When the lists share few vectors, $|S| = \Theta(Nk)$ and the same repair costs $\Theta(|S|)$.
+
+
+Under these constraints, Aker~\cite{aker} adopts \emph{del-consistency}:
+\begin{enumerate}
+  \item \emph{Validity.} A hit returns $k$ vectors, and none of them has been deleted.
+  \item \emph{Relaxed visibility.} The returned set need not equal the top-$k$ of the live collection.
+\end{enumerate}
+The model constrains search and deletion. It places no bound on the staleness of insertions.
+
+A data-materialized cache stores the vectors themselves, so both updates act on one set $S$ rather than on $N$ lists. A deletion marks one vector invalid. A query is answered by searching $S$, so the top-$k$ is taken from the surviving vectors and no reserve neighbors are stored. An insertion adds one vector to $S$. Once that insertion completes, every later query observes the new vector and returns it whenever it belongs to the top-$k$ of $S$. The cost depends on how $S$ is indexed. A flat list makes the insertion an $O(1)$ append, but then every search scans the list. QVCache instead keeps a graph index over $S$~\cite{freshdiskann}, in which an insertion costs $O(\log |S|)$.
+
+This design supports a stricter contract, which we call \emph{live-consistency}. It keeps the two conditions above and adds:
+\begin{enumerate}
+  \setcounter{enumi}{2}
+  \item \emph{Zero staleness.} Once a vector has been inserted, every subsequent query returns it whenever it belongs to that query's top-$k$.
+\end{enumerate}
+
+\begin{proposition}[Zero staleness]
+\label{prop:zero-staleness}
+Let $v$ be inserted into $S$, and let $q$ be issued after that insertion. If\/ $v \in \operatorname{kNN}_S(q)$, then\/ $v$ is returned.
+\end{proposition}
+
+\begin{proof}
+The insertion puts $v$ into $S$ before $q$ is issued. The cache answers $q$ by computing $\operatorname{kNN}_S(q)$, so every member of that set is returned, including $v$. Nothing in the argument depends on which queries were cached before the insertion.
+\end{proof}
